@@ -66,6 +66,42 @@ user32.SendMessageTimeoutW.argtypes = (wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, w
 user32.GetClassLongPtrW.restype = _H
 user32.GetClassLongPtrW.argtypes = (wt.HWND, ctypes.c_int)
 
+shell32 = ctypes.WinDLL("shell32")
+kernel32 = ctypes.WinDLL("kernel32")
+WndProc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+
+class WndClass(ctypes.Structure):  # WNDCLASSW
+    _fields_ = [("style", wt.UINT), ("lpfnWndProc", WndProc), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", _H), ("hIcon", _H), ("hCursor", _H),
+                ("hbrBackground", _H), ("lpszMenuName", wt.LPCWSTR),
+                ("lpszClassName", wt.LPCWSTR)]
+
+
+class NotifyIconData(ctypes.Structure):  # NOTIFYICONDATAW
+    _fields_ = [("cbSize", wt.DWORD), ("hWnd", wt.HWND), ("uID", wt.UINT), ("uFlags", wt.UINT),
+                ("uCallbackMessage", wt.UINT), ("hIcon", _H), ("szTip", wt.WCHAR * 128),
+                ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD), ("szInfo", wt.WCHAR * 256),
+                ("uVersion", wt.UINT), ("szInfoTitle", wt.WCHAR * 64), ("dwInfoFlags", wt.DWORD),
+                ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", _H)]
+
+
+kernel32.GetModuleHandleW.restype = user32.CreatePopupMenu.restype = _H
+kernel32.GetModuleHandleW.argtypes = (wt.LPCWSTR,)
+user32.DefWindowProcW.restype = ctypes.c_ssize_t
+user32.DefWindowProcW.argtypes = (wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+user32.RegisterClassW.argtypes = (ctypes.POINTER(WndClass),)
+user32.CreateWindowExW.restype = wt.HWND
+user32.CreateWindowExW.argtypes = (wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD) + (ctypes.c_int,) * 4 \
+    + (wt.HWND, _H, _H, _H)
+user32.AppendMenuW.argtypes = (_H, wt.UINT, ctypes.c_size_t, wt.LPCWSTR)
+user32.TrackPopupMenu.argtypes = (_H, wt.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HWND, _H)
+user32.DestroyMenu.argtypes = (_H,)
+shell32.Shell_NotifyIconW.argtypes = (wt.DWORD, ctypes.POINTER(NotifyIconData))
+shell32.ExtractIconExW.argtypes = (wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(_H),
+                                   ctypes.POINTER(_H), wt.UINT)
+
+TRAY_MSG = 0x8001  # WM_APP + 1
 VK_ALT, VK_LEFT, VK_RIGHT, MOD_ALT, WM_HOTKEY = 0x12, 0x25, 0x27, 0x1, 0x0312
 RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "AltArrowSwitcher"
 EX_TOOLWINDOW, EX_APPWINDOW, EX_NOACTIVATE = 0x80, 0x40000, 0x08000000
@@ -143,10 +179,37 @@ def hotkey_thread(q):
             and user32.RegisterHotKey(None, 2, MOD_ALT, VK_RIGHT)):
         q.put(None)
         return
+
+    def on_message(hwnd, msg, wp, lp):
+        if msg == TRAY_MSG and lp in (0x202, 0x205):  # left / right button up on the tray icon
+            menu, pt = user32.CreatePopupMenu(), wt.POINT()
+            user32.AppendMenuW(menu, 0, 1, "Quit")
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(hwnd)  # so the menu closes on an outside click
+            if user32.TrackPopupMenu(menu, 0x102, pt.x, pt.y, 0, hwnd, None) == 1:
+                shell32.Shell_NotifyIconW(2, ctypes.byref(nid))  # NIM_DELETE
+                q.put("quit")
+            user32.DestroyMenu(menu)
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+    # the tray icon lives here because it needs this thread's message loop
+    # ponytail: icon is not re-added if Explorer restarts; handle "TaskbarCreated" if that matters
+    inst, icon = kernel32.GetModuleHandleW(None), _H()
+    cls = WndClass(lpfnWndProc=WndProc(on_message), hInstance=inst,
+                   lpszClassName="AltArrowSwitcherTray")
+    user32.RegisterClassW(ctypes.byref(cls))
+    hwnd = user32.CreateWindowExW(0, cls.lpszClassName, "", 0, 0, 0, 0, 0, None, None, inst, None)
+    shell32.ExtractIconExW(sys.executable, 0, None, ctypes.byref(icon), 1)  # the exe's own icon
+    nid = NotifyIconData(ctypes.sizeof(NotifyIconData), hwnd, 1, 0x7, TRAY_MSG, icon.value,
+                         "Alt Arrow Switcher (Alt+Left / Alt+Right)")
+    shell32.Shell_NotifyIconW(0, ctypes.byref(nid))  # NIM_ADD
+
     msg = wt.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         if msg.message == WM_HOTKEY:
             q.put(-1 if msg.wParam == 1 else 1)
+        user32.DispatchMessageW(ctypes.byref(msg))
 
 
 class Switcher:
@@ -250,6 +313,7 @@ class Switcher:
             step = self.q.get()
             if step is None:
                 print("Alt+Left/Right is already registered by another program.", file=sys.stderr)
+            if step in (None, "quit"):
                 return self.root.destroy()
             if not self.visible:
                 self.open()
@@ -268,6 +332,8 @@ class Switcher:
 def selftest():
     assert fit(1600, 900, 0, 0, 200, 200) == (0, 43, 200, 156)
     assert fit(100, 200, 0, 0, 100, 100) == (25, 0, 75, 100)
+    if ctypes.sizeof(_H) == 8:
+        assert ctypes.sizeof(NotifyIconData) == 976  # must match the Win32 layout
     wins = list_windows()
     assert all(title for _, title in wins)
     icons = [icon_pixels(hwnd, 20, BG) for hwnd, _ in wins]
