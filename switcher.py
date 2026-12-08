@@ -7,10 +7,12 @@ previews, release Alt to switch.
     python switcher.py --selftest  check layout maths and list detected windows
 """
 import ctypes
+import math
 import queue
 import signal
 import sys
 import threading
+import time
 import tkinter as tk
 import winreg
 from ctypes import wintypes as wt
@@ -66,6 +68,7 @@ user32.SendMessageTimeoutW.argtypes = (wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, w
 user32.GetClassLongPtrW.restype = _H
 user32.GetClassLongPtrW.argtypes = (wt.HWND, ctypes.c_int)
 
+winmm = ctypes.WinDLL("winmm")
 shell32 = ctypes.WinDLL("shell32")
 kernel32 = ctypes.WinDLL("kernel32")
 WndProc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
@@ -174,6 +177,12 @@ def fit(sw, sh, l, t, r, b):
     return int(cx - w / 2), int(cy - h / 2), int(cx + w / 2), int(cy + h / 2)
 
 
+def mix(a, b, t):
+    """Colour between '#rrggbb' strings a (t=0) and b (t=1)."""
+    return "#%02x%02x%02x" % tuple(
+        round(int(a[i:i + 2], 16) * (1 - t) + int(b[i:i + 2], 16) * t) for i in (1, 3, 5))
+
+
 def hotkey_thread(q):
     if not (user32.RegisterHotKey(None, 1, MOD_ALT, VK_LEFT)
             and user32.RegisterHotKey(None, 2, MOD_ALT, VK_RIGHT)):
@@ -223,7 +232,7 @@ class Switcher:
         self.cw, self.ph, self.step, self.pad = 280 * s, 170 * s, 310 * s, 6 * s
         self.bh, self.isz = int(300 * s), int(20 * s)
         self.cy, self.gap = self.bh * 0.44, 20 * s
-        root.geometry(f"{self.sw}x{self.bh}+0+{(sh - self.bh) // 2}")
+        self.top, self.closing = (sh - self.bh) // 2, False
         self.cv = tk.Canvas(root, bg=BG, highlightthickness=0)
         self.cv.pack(fill="both", expand=True)
         self.visible, self.cards, self.sel, self.scroll = False, [], 0, 0.0
@@ -235,6 +244,7 @@ class Switcher:
         wins = list_windows()  # taken before we show, so the overlay isn't in it
         if not wins:
             return
+        self.root.geometry(f"{self.sw}x2+0+{self.top + self.bh // 2}")  # starts as a thin line
         self.root.deiconify()
         self.root.update_idletasks()
         me = user32.GetAncestor(self.root.winfo_id(), 2)
@@ -264,49 +274,61 @@ class Switcher:
                 card["thumb"], card["aspect"] = thumb, (max(size.cx, 1), max(size.cy, 1))
             self.cards.append(card)
         self.count = self.cv.create_text(self.sw / 2, self.bh - 16, fill=DIM, font=("Segoe UI", 9))
-        self.sel, self.scroll, self.visible = 0, 0.0, True
+        self.sel, self.scroll, self.visible, self.closing = 0, 0.0, True, False
+        self.reveal, self.h, self.last = 0.0, 0, time.perf_counter()
+        winmm.timeBeginPeriod(1)  # 1 ms timers while visible, so frames are evenly paced
 
     def layout(self):
-        for i, c in enumerate(self.cards):
-            d = i * self.step - self.scroll           # px from screen centre
+        e = 1 - (1 - self.reveal) ** 3                # ease-out of the open/close wipe
+        h = max(2, int(self.bh * e))
+        off = (self.bh - h) // 2                      # the band grows out from its centre line
+        if h != self.h:
+            self.h = h
+            self.root.geometry(f"{self.sw}x{h}+0+{self.top + off}")
+        cy, grow = self.cy - off, 0.9 + 0.1 * e       # cards stay put on screen and swell in
+        for c_i, c in enumerate(self.cards):
+            d = c_i * self.step - self.scroll         # px from screen centre
             k = max(0.0, 1 - abs(d) / self.step)      # 1 when centred, 0 one card away
-            w, h = self.cw * (1 + 0.12 * k), self.ph * (1 + 0.12 * k)
+            k = k * k * (3 - 2 * k)                   # smoothstep: highlight eases in and out
+            w, ch = self.cw * (1 + 0.12 * k) * grow, self.ph * (1 + 0.12 * k) * grow
             cx = self.sw / 2 + d
-            box = (cx - w / 2, self.cy - h / 2, cx + w / 2, self.cy + h / 2)
-            on = i == self.sel
+            box = (cx - w / 2, cy - ch / 2, cx + w / 2, cy + ch / 2)
             self.cv.coords(c["rect"], *box)
-            self.cv.itemconfigure(c["rect"], outline=FG if on else CARD)
+            self.cv.itemconfigure(c["rect"], outline=mix(CARD, FG, k))
             row = box[3] + self.gap
             if "icon" in c:
                 self.cv.coords(c["icon"], box[0] + self.isz / 2, row)
             self.cv.coords(c["text"], box[0] + (self.isz * 1.4 if "icon" in c else 0), row)
-            self.cv.itemconfigure(c["text"], fill=FG if on else DIM)
+            self.cv.itemconfigure(c["text"], fill=mix(DIM, FG, k))
             if "note" in c:
-                self.cv.coords(c["note"], cx, self.cy)
+                self.cv.coords(c["note"], cx, cy)
             if c["thumb"]:
                 p = self.pad
                 dest = fit(*c["aspect"], box[0] + p, box[1] + p, box[2] - p, box[3] - p)
                 props = ThumbProps(0x1 | 0x4 | 0x8 | 0x10, wt.RECT(*dest), wt.RECT(),
-                                   int(130 + 125 * k), True, False)
+                                   int((130 + 125 * k) * e), True, False)
                 dwm.DwmUpdateThumbnailProperties(c["thumb"], ctypes.byref(props))
+        self.cv.coords(self.count, self.sw / 2, self.bh - 16 - off)
         self.cv.itemconfigure(self.count, text=f"{self.sel + 1} / {len(self.cards)}")
 
-    def close(self, switch):
-        if switch:
-            hwnd = self.cards[self.sel]["hwnd"]
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            if not user32.SetForegroundWindow(hwnd):
-                # focus-steal guard said no: a synthetic Alt tap lifts it
-                user32.keybd_event(VK_ALT, 0, 0, 0)
-                user32.SetForegroundWindow(hwnd)
-                user32.keybd_event(VK_ALT, 0, 2, 0)
+    def activate(self):
+        hwnd = self.cards[self.sel]["hwnd"]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if not user32.SetForegroundWindow(hwnd):
+            # focus-steal guard said no: a synthetic Alt tap lifts it
+            user32.keybd_event(VK_ALT, 0, 0, 0)
+            user32.SetForegroundWindow(hwnd)
+            user32.keybd_event(VK_ALT, 0, 2, 0)
+
+    def hide(self):
         for c in self.cards:
             if c["thumb"]:
                 dwm.DwmUnregisterThumbnail(c["thumb"])
         self.cv.delete("all")
         self.root.withdraw()
-        self.visible, self.cards = False, []
+        winmm.timeEndPeriod(1)
+        self.visible, self.closing, self.cards = False, False, []
 
     def tick(self):
         while not self.q.empty():
@@ -315,23 +337,33 @@ class Switcher:
                 print("Alt+Left/Right is already registered by another program.", file=sys.stderr)
             if step in (None, "quit"):
                 return self.root.destroy()
+            if self.closing:
+                self.hide()  # pressed again mid-close: start over with a fresh list
             if not self.visible:
                 self.open()
             if self.visible:
                 self.sel = (self.sel + step) % len(self.cards)
         if self.visible:
-            if not user32.GetAsyncKeyState(VK_ALT) & 0x8000:
-                self.close(switch=True)
+            now = time.perf_counter()
+            dt, self.last = min(now - self.last, 0.05), now
+            if not self.closing and not user32.GetAsyncKeyState(VK_ALT) & 0x8000:
+                self.activate()  # switch at once; the band wipes shut on top of it
+                self.closing = True
+            self.reveal = min(1.0, max(0.0, self.reveal + (-dt / 0.11 if self.closing else dt / 0.18)))
+            if self.closing and self.reveal == 0:
+                self.hide()
             else:
                 gap = self.sel * self.step - self.scroll
-                self.scroll += gap if abs(gap) < 0.5 else gap * 0.22  # ease-out
+                # time-based ease-out: same speed whatever the frame rate
+                self.scroll += gap if abs(gap) < 0.5 else gap * (1 - math.exp(-dt * 13))
                 self.layout()
-        self.root.after(16 if self.visible else 40, self.tick)
+        self.root.after(8 if self.visible else 40, self.tick)
 
 
 def selftest():
     assert fit(1600, 900, 0, 0, 200, 200) == (0, 43, 200, 156)
     assert fit(100, 200, 0, 0, 100, 100) == (25, 0, 75, 100)
+    assert (mix(BG, FG, 0), mix(BG, FG, 1), mix("#000000", "#ffffff", 0.5)) == (BG, FG, "#808080")
     if ctypes.sizeof(_H) == 8:
         assert ctypes.sizeof(NotifyIconData) == 976  # must match the Win32 layout
     wins = list_windows()
