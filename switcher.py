@@ -113,7 +113,7 @@ user32.CallNextHookEx.argtypes = (_H, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 kernel32.CreateMutexW.argtypes = (_H, wt.BOOL, wt.LPCWSTR)
 
 VK_ALT, VK_LEFT, VK_RIGHT, VK_RSHIFT = 0x12, 0x25, 0x27, 0xA1
-RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "AltArrowSwitcher"
+RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "WindowSwitcher"
 EX_TOOLWINDOW, EX_APPWINDOW, EX_NOACTIVATE = 0x80, 0x40000, 0x08000000
 
 BG, CARD, DIM, FG = "#1e1e1e", "#2b2b2b", "#9a9a9a", "#ffffff"
@@ -168,13 +168,14 @@ def icon_pixels(hwnd, size, bg):
 def set_autostart(on):
     """Add/remove this exe in the current user's 'run at sign-in' registry key."""
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-        if on:
-            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, f'"{sys.executable}"')
-        else:
+        # "AltArrowSwitcher" is the entry left by releases before the rename; always clear it
+        for name in ("AltArrowSwitcher", RUN_NAME):
             try:
-                winreg.DeleteValue(key, RUN_NAME)
+                winreg.DeleteValue(key, name)
             except FileNotFoundError:
                 pass
+        if on:
+            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, f'"{sys.executable}"')
 
 
 def fit(sw, sh, l, t, r, b):
@@ -226,7 +227,7 @@ def hotkey_thread(q):
     # ponytail: icon is not re-added if Explorer restarts; handle "TaskbarCreated" if that matters
     inst, icon = kernel32.GetModuleHandleW(None), _H()
     cls = WndClass(lpfnWndProc=WndProc(on_message), hInstance=inst,
-                   lpszClassName="AltArrowSwitcherTray")
+                   lpszClassName="WindowSwitcherTray")
     user32.RegisterClassW(ctypes.byref(cls))
     hwnd = user32.CreateWindowExW(0, cls.lpszClassName, "", 0, 0, 0, 0, 0, None, None, inst, None)
     shell32.ExtractIconExW(sys.executable, 0, None, ctypes.byref(icon), 1)  # the exe's own icon
@@ -405,7 +406,7 @@ if __name__ == "__main__":
     else:
         if getattr(sys, "frozen", False):  # only the built exe registers itself, not python.exe
             set_autostart(True)
-        kernel32.CreateMutexW(None, False, "AltArrowSwitcherSingleInstance")
+        kernel32.CreateMutexW(None, False, "WindowSwitcherSingleInstance")
         if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS: already running
             sys.exit()
         signal.signal(signal.SIGINT, signal.SIG_DFL)  # let Ctrl+C kill the Tk loop
