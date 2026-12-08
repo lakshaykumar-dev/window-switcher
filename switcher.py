@@ -1,7 +1,7 @@
-"""Alt+Left / Alt+Right window switcher for Windows (stdlib only).
+"""Right Shift + Left / Right window switcher for Windows (stdlib only).
 
-Hold Alt, tap Left/Right to move through open windows in a strip of live
-previews, release Alt to switch.
+Hold Right Shift, tap Left/Right to move through open windows in a strip of live
+previews, release Right Shift to switch.
 
     python switcher.py             run (Ctrl+C to quit; use pythonw for no console)
     python switcher.py --selftest  check layout maths and list detected windows
@@ -70,7 +70,7 @@ user32.GetClassLongPtrW.argtypes = (wt.HWND, ctypes.c_int)
 
 winmm = ctypes.WinDLL("winmm")
 shell32 = ctypes.WinDLL("shell32")
-kernel32 = ctypes.WinDLL("kernel32")
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 WndProc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
 
@@ -105,7 +105,14 @@ shell32.ExtractIconExW.argtypes = (wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(_H),
                                    ctypes.POINTER(_H), wt.UINT)
 
 TRAY_MSG = 0x8001  # WM_APP + 1
-VK_ALT, VK_LEFT, VK_RIGHT, MOD_ALT, WM_HOTKEY = 0x12, 0x25, 0x27, 0x1, 0x0312
+HookProc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+user32.SetWindowsHookExW.restype = kernel32.CreateMutexW.restype = _H
+user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HookProc, _H, wt.DWORD)
+user32.CallNextHookEx.restype = ctypes.c_ssize_t
+user32.CallNextHookEx.argtypes = (_H, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+kernel32.CreateMutexW.argtypes = (_H, wt.BOOL, wt.LPCWSTR)
+
+VK_ALT, VK_LEFT, VK_RIGHT, VK_RSHIFT = 0x12, 0x25, 0x27, 0xA1
 RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "AltArrowSwitcher"
 EX_TOOLWINDOW, EX_APPWINDOW, EX_NOACTIVATE = 0x80, 0x40000, 0x08000000
 
@@ -184,8 +191,21 @@ def mix(a, b, t):
 
 
 def hotkey_thread(q):
-    if not (user32.RegisterHotKey(None, 1, MOD_ALT, VK_LEFT)
-            and user32.RegisterHotKey(None, 2, MOD_ALT, VK_RIGHT)):
+    def down(vk):
+        return user32.GetAsyncKeyState(vk) & 0x8000
+
+    def on_key(code, wp, lp):
+        # Windows hotkeys can't tell Right Shift from Left, so watch the keyboard directly and
+        # swallow only Right Shift + Left/Right; Left Shift + arrows still selects text.
+        vk = ctypes.cast(lp, ctypes.POINTER(wt.DWORD))[0]  # KBDLLHOOKSTRUCT.vkCode
+        if (code == 0 and wp == 0x100 and vk in (VK_LEFT, VK_RIGHT) and down(VK_RSHIFT)
+                and not (down(0xA0) or down(0x11) or down(VK_ALT))):  # no LShift / Ctrl / Alt
+            q.put(-1 if vk == VK_LEFT else 1)
+            return 1
+        return user32.CallNextHookEx(None, code, wp, lp)
+
+    hook_proc = HookProc(on_key)  # keep alive: Windows holds a pointer to it
+    if not user32.SetWindowsHookExW(13, hook_proc, kernel32.GetModuleHandleW(None), 0):
         q.put(None)
         return
 
@@ -211,13 +231,11 @@ def hotkey_thread(q):
     hwnd = user32.CreateWindowExW(0, cls.lpszClassName, "", 0, 0, 0, 0, 0, None, None, inst, None)
     shell32.ExtractIconExW(sys.executable, 0, None, ctypes.byref(icon), 1)  # the exe's own icon
     nid = NotifyIconData(ctypes.sizeof(NotifyIconData), hwnd, 1, 0x7, TRAY_MSG, icon.value,
-                         "Alt Arrow Switcher (Alt+Left / Alt+Right)")
+                         "Window Switcher (Right Shift + Left / Right)")
     shell32.Shell_NotifyIconW(0, ctypes.byref(nid))  # NIM_ADD
 
     msg = wt.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        if msg.message == WM_HOTKEY:
-            q.put(-1 if msg.wParam == 1 else 1)
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:  # also pumps the key hook
         user32.DispatchMessageW(ctypes.byref(msg))
 
 
@@ -334,7 +352,7 @@ class Switcher:
         while not self.q.empty():
             step = self.q.get()
             if step is None:
-                print("Alt+Left/Right is already registered by another program.", file=sys.stderr)
+                print("Could not install the keyboard hook.", file=sys.stderr)
             if step in (None, "quit"):
                 return self.root.destroy()
             if self.closing:
@@ -346,7 +364,7 @@ class Switcher:
         if self.visible:
             now = time.perf_counter()
             dt, self.last = min(now - self.last, 0.05), now
-            if not self.closing and not user32.GetAsyncKeyState(VK_ALT) & 0x8000:
+            if not self.closing and not user32.GetAsyncKeyState(VK_RSHIFT) & 0x8000:
                 self.activate()  # switch at once; the band wipes shut on top of it
                 self.closing = True
             self.reveal = min(1.0, max(0.0, self.reveal + (-dt / 0.11 if self.closing else dt / 0.18)))
@@ -387,5 +405,8 @@ if __name__ == "__main__":
     else:
         if getattr(sys, "frozen", False):  # only the built exe registers itself, not python.exe
             set_autostart(True)
+        kernel32.CreateMutexW(None, False, "AltArrowSwitcherSingleInstance")
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS: already running
+            sys.exit()
         signal.signal(signal.SIGINT, signal.SIG_DFL)  # let Ctrl+C kill the Tk loop
         Switcher().root.mainloop()
