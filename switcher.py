@@ -1,7 +1,7 @@
 """Right Shift + Left / Right window switcher for Windows (stdlib only).
 
 Hold Right Shift, tap Left/Right to move through open windows in a strip of live
-previews, release Right Shift to switch.
+previews, release Right Shift to switch. Right Ctrl + Left/Right switches virtual desktop.
 
     python switcher.py             run (Ctrl+C to quit; use pythonw for no console)
     python switcher.py --selftest  check layout maths and list detected windows
@@ -198,7 +198,14 @@ def hotkey_thread(q):
     def on_key(code, wp, lp):
         # Windows hotkeys can't tell Right Shift from Left, so watch the keyboard directly and
         # swallow only Right Shift + Left/Right; Left Shift + arrows still selects text.
-        vk = ctypes.cast(lp, ctypes.POINTER(wt.DWORD))[0]  # KBDLLHOOKSTRUCT.vkCode
+        vk, _, flags = ctypes.cast(lp, ctypes.POINTER(wt.DWORD))[0:3]  # KBDLLHOOKSTRUCT
+        # Right Ctrl + Left/Right -> Win+Ctrl+arrow, the system's own desktop switch. Ctrl is
+        # already held, so only Win and the arrow are sent; skip our own injected arrow (0x10).
+        if (code == 0 and wp == 0x100 and vk in (VK_LEFT, VK_RIGHT) and not flags & 0x10
+                and down(0xA3) and not (down(0xA2) or down(0x10) or down(VK_ALT))):
+            for key, up in ((0x5B, 0), (vk, 1), (vk, 3), (0x5B, 2)):  # 1 = extended key, 2 = up
+                user32.keybd_event(key, 0, up, 0)
+            return 1
         if (code == 0 and wp == 0x100 and vk in (VK_LEFT, VK_RIGHT) and down(VK_RSHIFT)
                 and not (down(0xA0) or down(0x11) or down(VK_ALT))):  # no LShift / Ctrl / Alt
             q.put(-1 if vk == VK_LEFT else 1)
